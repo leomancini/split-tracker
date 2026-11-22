@@ -34,6 +34,10 @@ import {
   deleteExpense,
   updatePaymentHandles,
   updateExpenseClassification,
+  hasServiceAccess,
+  grantServiceAccess,
+  getServiceGroups,
+  getServiceRoster,
 } from './db.js';
 import { sendInviteEmail } from './mail.js';
 import { classifyExpense } from './icon-picker.js';
@@ -130,6 +134,28 @@ export function buildMcpServer(userId) {
   const server = new McpServer({ name: 'split-tracker', version: '1.0.0' });
   const me = getUserById(userId);
 
+  // A service account (e.g. the fcclaude Discord bot) relays requests from
+  // several people and is not a member of any group. It reaches the groups it
+  // was granted (service_group_access) with owner-level rights, and because it
+  // has no identity of its own inside a group, anything that would default to
+  // "me" — the payer, the requester, whose handles — must be named explicitly.
+  const isService = !!me?.is_service;
+  const canAccess = (groupId) => (isService ? hasServiceAccess(groupId, userId) : isGroupMember(groupId, userId));
+  const hasOwnerRights = (groupId) => (isService ? hasServiceAccess(groupId, userId) : isGroupOwner(groupId, userId));
+  const NO_ACCESS = isService
+    ? 'This service account has not been granted access to that group.'
+    : 'You are not a member of this group.';
+
+  // Member references: id, name, or email, plus "me"/"myself" for a real user.
+  const makeRefResolver = (members) => {
+    const resolve = makeMemberResolver(members);
+    return (value) => {
+      if (!/^(me|myself)$/i.test(String(value).trim())) return resolve(value);
+      if (!isService) return { id: userId };
+      return { error: `"${value}" means nothing for a service account — name the actual member. Members: ${members.map(m => `${m.id}=${m.name}`).join(', ')}.` };
+    };
+  };
+
   server.registerTool('whoami', {
     description: "Get the signed-in user's Split Tracker profile (id, name, email, payment handles).",
     inputSchema: {},
@@ -140,6 +166,12 @@ export function buildMcpServer(userId) {
       id: user.id, name: user.name, email: user.email,
       venmo_handle: user.venmo_handle || null, cashapp_handle: user.cashapp_handle || null,
     };
+    if (isService) {
+      return ok(
+        `You are the service account ${user.name} (id ${user.id}). You are not a member of any group; you act on behalf of the members of the groups you were granted. Always name the real member for paid_by, requester, etc.`,
+        { ...profile, is_service: true }
+      );
+    }
     return ok(`You are ${user.name} <${user.email}> (id ${user.id}).`, profile);
   });
 
@@ -147,43 +179,61 @@ export function buildMcpServer(userId) {
     description: 'List the groups you belong to, with member counts.',
     inputSchema: { include_demo: z.boolean().optional() },
   }, async ({ include_demo }) => {
-    const groups = getUserGroups(userId, !!include_demo);
+    const groups = isService ? getServiceGroups(userId) : getUserGroups(userId, !!include_demo);
     const summary = groups.map(g => ({ id: g.id, name: g.name, role: g.role, member_count: g.member_count }));
     return ok(summary.length ? summary.map(g => `#${g.id} ${g.name} (${g.member_count} members, ${g.role})`).join('\n') : 'No groups yet.', { groups: summary });
   });
 
   server.registerTool('get_group', {
-    description: 'Get a group you belong to: members, pending invites, and expenses.',
+    description: 'Get a group you belong to: members, pending invites, expenses, and settlements (the payments that would square everyone up: who owes whom how much right now).',
     inputSchema: { group_id: z.number().int() },
   }, async ({ group_id }) => {
     const group = getGroup(group_id);
     if (!group) return fail('Group not found.');
-    if (!isGroupMember(group_id, userId)) return fail('You are not a member of this group.');
+    if (!canAccess(group_id)) return fail(NO_ACCESS);
     const members = getGroupMembers(group_id);
     const invites = getGroupInvites(group_id);
     const expenses = getGroupExpenses(group_id);
-    const isOwner = isGroupOwner(group_id, userId);
+    const isOwner = hasOwnerRights(group_id);
+    const settlements = getGroupSettlements(group_id);
     return ok(
       `${group.name} (#${group.id}) — ${members.length} members, ${invites.length} pending invites, ${expenses.length} expenses.`,
-      { group, members, invites, expenses, isOwner }
+      { group, members, invites, expenses, settlements, isOwner }
     );
   });
 
   server.registerTool('create_group', {
-    description: 'Create a new group (you become the owner). Optionally invite people by email.',
-    inputSchema: { name: z.string().min(1), invite_emails: z.array(z.string().email()).optional() },
-  }, async ({ name, invite_emails }) => {
+    description: isService
+      ? 'Create a new group. owner is required: the id, name, or email of the person who will own it (someone already in a group you can access). Optionally invite others by email.'
+      : 'Create a new group (you become the owner). Optionally invite people by email.',
+    inputSchema: {
+      name: z.string().min(1),
+      invite_emails: z.array(z.string().email()).optional(),
+      ...(isService ? { owner: z.union([z.number().int(), z.string()]).optional() } : {}),
+    },
+  }, async ({ name, invite_emails, owner }) => {
     const trimmed = decodeEntities(name.trim());
     if (!trimmed) return fail('Name is required.');
-    const groupId = createGroup(trimmed, userId);
+
+    // A service account can't own a group (owning means being a member), so
+    // the group goes to a named person and the service account gets access.
+    let ownerUser = me;
+    if (isService) {
+      if (owner == null) return fail('owner is required: ask who should own the new group.');
+      const r = makeMemberResolver(getServiceRoster(userId))(owner);
+      if (r.error) return fail(`owner: ${r.error}`);
+      ownerUser = getUserById(r.id);
+    }
+    const groupId = createGroup(trimmed, ownerUser.id);
+    if (isService) grantServiceAccess(userId, groupId);
 
     const invited = [];
     for (const raw of invite_emails || []) {
       const email = raw.trim().toLowerCase();
-      if (!email || !email.includes('@') || email === me.email.toLowerCase()) continue;
-      const result = createInvite(groupId, email, userId);
+      if (!email || !email.includes('@') || email === ownerUser.email.toLowerCase()) continue;
+      const result = createInvite(groupId, email, ownerUser.id);
       if (result.success) {
-        sendInviteEmail({ to: email, inviterName: me.name, groupName: trimmed });
+        sendInviteEmail({ to: email, inviterName: ownerUser.name, groupName: trimmed });
         invited.push(email);
       }
     }
@@ -194,7 +244,7 @@ export function buildMcpServer(userId) {
     description: 'Rename a group you own.',
     inputSchema: { group_id: z.number().int(), name: z.string().min(1) },
   }, async ({ group_id, name }) => {
-    if (!isGroupOwner(group_id, userId)) return fail('Only the group owner can rename it.');
+    if (!hasOwnerRights(group_id)) return fail(isService ? NO_ACCESS : 'Only the group owner can rename it.');
     const trimmed = decodeEntities(name.trim());
     if (!trimmed) return fail('Name is required.');
     renameGroup(group_id, trimmed);
@@ -205,7 +255,7 @@ export function buildMcpServer(userId) {
     description: 'Invite someone to a group you belong to, by email.',
     inputSchema: { group_id: z.number().int(), email: z.string().email() },
   }, async ({ group_id, email }) => {
-    if (!isGroupMember(group_id, userId)) return fail('You are not a member of this group.');
+    if (!canAccess(group_id)) return fail(NO_ACCESS);
     const addr = email.trim().toLowerCase();
     if (!addr.includes('@')) return fail('Invalid email.');
     const result = createInvite(group_id, addr, userId);
@@ -250,15 +300,18 @@ export function buildMcpServer(userId) {
     description: 'Remove a member from a group you own.',
     inputSchema: { group_id: z.number().int(), user_id: z.number().int() },
   }, async ({ group_id, user_id }) => {
-    if (!isGroupOwner(group_id, userId)) return fail('Only the group owner can remove members.');
+    if (!hasOwnerRights(group_id)) return fail(isService ? NO_ACCESS : 'Only the group owner can remove members.');
     if (user_id === userId) return fail('You cannot remove yourself.');
+    if (isService && isGroupOwner(group_id, user_id)) return fail('The group owner cannot be removed.');
     removeMember(group_id, user_id);
     return ok(`Removed member ${user_id} from group #${group_id}.`, { groupId: group_id, userId: user_id });
   });
 
   server.registerTool('add_expense', {
     description: [
-      'Add an expense to a group you belong to. You are the payer unless paid_by names another member. The category and icon are auto-classified.',
+      isService
+        ? 'Add an expense to a group. paid_by is REQUIRED and must name the member who actually paid — there is no default payer, and "me" is not accepted. If the person did not say who paid, ask them before calling this. The category and icon are auto-classified.'
+        : 'Add an expense to a group you belong to. You are the payer unless paid_by names another member. The category and icon are auto-classified.',
       'paid_by, settled_with, and split_participants accept a member id, name, or email — you do NOT need to look up ids first.',
       '',
       'Choose split_type:',
@@ -281,21 +334,22 @@ export function buildMcpServer(userId) {
     },
   }, async (args) => {
     const { group_id } = args;
-    if (!isGroupMember(group_id, userId)) return fail('You are not a member of this group.');
+    if (!canAccess(group_id)) return fail(NO_ACCESS);
     const name = decodeEntities(args.name.trim());
     if (!name) return fail('Name is required.');
 
     // "me"/"myself" is a convenient self-reference; otherwise resolve against the roster.
     const members = getGroupMembers(group_id);
     const nameOf = (id) => members.find(m => m.id === id)?.name || `#${id}`;
-    const resolve = makeMemberResolver(members);
-    const resolveRef = (value) => /^(me|myself)$/i.test(String(value).trim()) ? { id: userId } : resolve(value);
+    const resolveRef = makeRefResolver(members);
 
     let paidBy = userId;
     if (args.paid_by != null) {
       const r = resolveRef(args.paid_by);
       if (r.error) return fail(`paid_by: ${r.error}`);
       paidBy = r.id;
+    } else if (isService) {
+      return fail(`paid_by is required — nothing was added. Ask who paid, then call again with paid_by set to that member. Members: ${members.map(m => `${m.id}=${m.name}`).join(', ')}.`);
     }
     let settledWith = null;
     if (args.settled_with != null) {
@@ -360,7 +414,7 @@ export function buildMcpServer(userId) {
     description: 'List the expenses in a group you belong to.',
     inputSchema: { group_id: z.number().int() },
   }, async ({ group_id }) => {
-    if (!isGroupMember(group_id, userId)) return fail('You are not a member of this group.');
+    if (!canAccess(group_id)) return fail(NO_ACCESS);
     const expenses = getGroupExpenses(group_id);
     return ok(
       expenses.length ? expenses.map(e => `#${e.id} ${e.name} — $${e.amount} (paid by ${e.paid_by_name})`).join('\n') : 'No expenses yet.',
@@ -395,7 +449,7 @@ export function buildMcpServer(userId) {
     const group = getGroup(group_id);
     if (!group) return fail('Group not found.');
     if (group.is_demo) return fail('Cannot edit expenses in a demo group.');
-    if (!isGroupMember(group_id, userId)) return fail('You are not a member of this group.');
+    if (!canAccess(group_id)) return fail(NO_ACCESS);
 
     const expense = getExpenseById(expense_id);
     if (!expense || expense.group_id !== group_id) return fail('Expense not found.');
@@ -423,8 +477,7 @@ export function buildMcpServer(userId) {
 
     const members = getGroupMembers(group_id);
     const nameOf = (id) => members.find(m => m.id === id)?.name || `#${id}`;
-    const resolve = makeMemberResolver(members);
-    const resolveRef = (value) => /^(me|myself)$/i.test(String(value).trim()) ? { id: userId } : resolve(value);
+    const resolveRef = makeRefResolver(members);
 
     let paidBy = expense.paid_by;
     if (args.paid_by != null) {
@@ -608,10 +661,10 @@ export function buildMcpServer(userId) {
     description: 'Delete an expense. Allowed if you paid it or you own the group.',
     inputSchema: { group_id: z.number().int(), expense_id: z.number().int() },
   }, async ({ group_id, expense_id }) => {
-    if (!isGroupMember(group_id, userId)) return fail('You are not a member of this group.');
+    if (!canAccess(group_id)) return fail(NO_ACCESS);
     const expense = getExpenseById(expense_id);
     if (!expense || expense.group_id !== group_id) return fail('Expense not found.');
-    if (expense.paid_by !== userId && !isGroupOwner(group_id, userId)) {
+    if (expense.paid_by !== userId && !hasOwnerRights(group_id)) {
       return fail('Only the payer or the group owner can delete this expense.');
     }
     deleteExpense(expense_id);
@@ -620,7 +673,9 @@ export function buildMcpServer(userId) {
 
   server.registerTool('request', {
     description: [
-      'Nudge a group member who owes you money in a group by sending them a push notification reminder (leaves the balance unsettled).',
+      isService
+        ? 'Nudge a group member who owes another member money by sending them a push notification reminder (leaves the balance unsettled). requester is REQUIRED: the member who is owed and is asking to be paid.'
+        : 'Nudge a group member who owes you money in a group by sending them a push notification reminder (leaves the balance unsettled).',
       'member accepts a member id, name, or email — you do NOT need to look up ids first.',
       'The amount owed is calculated automatically from the group balance.',
     ].join('\n'),
@@ -628,11 +683,12 @@ export function buildMcpServer(userId) {
       group_id: z.number().int(),
       member: z.union([z.number().int(), z.string()]),
       note: z.string().max(200).optional(),
+      ...(isService ? { requester: z.union([z.number().int(), z.string()]).optional() } : {}),
     },
-  }, async ({ group_id, member, note }) => {
+  }, async ({ group_id, member, note, requester: requesterRef }) => {
     const group = getGroup(group_id);
     if (!group) return fail('Group not found.');
-    if (!isGroupMember(group_id, userId)) return fail('You are not a member of this group.');
+    if (!canAccess(group_id)) return fail(NO_ACCESS);
     if (group.is_demo) return fail('Cannot send payment requests in a demo group.');
 
     if (/^(me|myself)$/i.test(String(member).trim())) {
@@ -641,26 +697,38 @@ export function buildMcpServer(userId) {
 
     const members = getGroupMembers(group_id);
     const resolve = makeMemberResolver(members);
+
+    // The person being paid: the caller, or for a service account the member
+    // it is relaying for.
+    let requesterId = userId;
+    if (isService) {
+      if (requesterRef == null) return fail('requester is required: the member who is asking to be paid.');
+      const r = makeRefResolver(members)(requesterRef);
+      if (r.error) return fail(`requester: ${r.error}`);
+      requesterId = r.id;
+    }
+    const requester = getUserById(requesterId) || me;
+    const subj = isService ? requester.name : 'you';
+
     const resolved = resolve(member);
     if (resolved.error) return fail(resolved.error);
-    if (resolved.id === userId) return fail('You cannot send a payment request to yourself.');
+    if (resolved.id === requesterId) return fail('You cannot send a payment request to yourself.');
 
     const target = members.find(m => m.id === resolved.id);
     const settlements = getGroupSettlements(group_id);
-    const owedToMe = settlements.find(s => s.from === target.id && s.to === userId);
+    const owedToMe = settlements.find(s => s.from === target.id && s.to === requesterId);
     if (!owedToMe) {
-      const iOweThem = settlements.find(s => s.from === userId && s.to === target.id);
+      const iOweThem = settlements.find(s => s.from === requesterId && s.to === target.id);
       if (iOweThem) {
-        return fail(`${target.name} doesn't owe you in "${group.name}" — you owe ${target.name} $${iOweThem.amt.toFixed(2)}.`);
+        return fail(`${target.name} doesn't owe ${subj} in "${group.name}" — ${subj} ${isService ? 'owes' : 'owe'} ${target.name} $${iOweThem.amt.toFixed(2)}.`);
       }
-      return fail(`${target.name} doesn't owe you anything in "${group.name}".`);
+      return fail(`${target.name} doesn't owe ${subj} anything in "${group.name}".`);
     }
 
     const trimmedNote = note ? decodeEntities(note.trim()) : '';
-    const requester = getUserById(userId) || me;
     const pushResult = await sendPaymentRequestNotification({
       group,
-      requesterId: userId,
+      requesterId,
       requesterName: requester?.name,
       recipientId: target.id,
       amount: owedToMe.amt,
@@ -690,11 +758,29 @@ export function buildMcpServer(userId) {
   });
 
   server.registerTool('update_payment_handles', {
-    description: 'Update your Venmo and/or Cash App handles used for settlements.',
-    inputSchema: { venmo_handle: z.string().optional(), cashapp_handle: z.string().optional() },
-  }, async ({ venmo_handle, cashapp_handle }) => {
+    description: isService
+      ? "Update a member's Venmo and/or Cash App handles used for settlements. member is REQUIRED (id, name, or email): only change the handles of the person who asked."
+      : 'Update your Venmo and/or Cash App handles used for settlements.',
+    inputSchema: {
+      venmo_handle: z.string().optional(),
+      cashapp_handle: z.string().optional(),
+      ...(isService ? { member: z.union([z.number().int(), z.string()]).optional() } : {}),
+    },
+  }, async ({ venmo_handle, cashapp_handle, member }) => {
     const venmo = (venmo_handle || '').trim().replace(/^@/, '');
     const cashapp = (cashapp_handle || '').trim().replace(/^\$/, '');
+    if (isService) {
+      if (member == null) return fail('member is required: whose handles are these?');
+      const r = makeMemberResolver(getServiceRoster(userId))(member);
+      if (r.error) return fail(`member: ${r.error}`);
+      // Relayed from chat, where people set one handle at a time: an omitted
+      // handle keeps its current value rather than being cleared.
+      const target = getUserById(r.id);
+      const nextVenmo = venmo_handle === undefined ? target.venmo_handle : venmo;
+      const nextCashapp = cashapp_handle === undefined ? target.cashapp_handle : cashapp;
+      updatePaymentHandles(target.id, nextVenmo, nextCashapp);
+      return ok(`Updated payment handles for ${target.name}.`, { member_id: target.id, venmo_handle: nextVenmo || null, cashapp_handle: nextCashapp || null });
+    }
     updatePaymentHandles(userId, venmo, cashapp);
     return ok('Updated your payment handles.', { venmo_handle: venmo || null, cashapp_handle: cashapp || null });
   });

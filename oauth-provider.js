@@ -6,7 +6,7 @@
 // callback below), then issue our own opaque tokens bound to a users.id.
 
 import { InvalidGrantError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import { findOrCreateUser } from './db.js';
+import { findOrCreateUser, getServiceTokenByHash } from './db.js';
 import {
   randomToken,
   sha256,
@@ -155,6 +155,21 @@ export class SplitTrackerOAuthProvider {
 
   async verifyAccessToken(token) {
     const hash = sha256(token);
+
+    // Static service-account token (see service-user.js). These never go
+    // through Google or the OAuth dance and do not expire; the bearer
+    // middleware insists on an expiry, so report a rolling one.
+    const service = getServiceTokenByHash(hash);
+    if (service) {
+      return {
+        token,
+        clientId: `service:${service.user_id}`,
+        scopes: ['split:read', 'split:write'],
+        expiresAt: Math.floor(Date.now() / 1000) + ACCESS_TTL,
+        extra: { userId: service.user_id },
+      };
+    }
+
     const row = getTokenByAccessHash(hash);
     if (!row) throw new InvalidTokenError('Invalid access token');
     if (row.access_expires_at < Date.now()) {

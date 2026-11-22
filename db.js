@@ -112,6 +112,32 @@ try {
   // Column already exists
 }
 
+try {
+  db.exec('ALTER TABLE users ADD COLUMN is_service INTEGER NOT NULL DEFAULT 0');
+} catch (e) {
+  // Column already exists
+}
+
+// Service accounts (users.is_service = 1) are non-human callers such as a chat
+// bot. They authenticate to the MCP endpoint with a static token instead of
+// Google, and they are deliberately NOT rows in group_members: an equal split
+// with no explicit participants divides among every member, so a bot that was
+// a member would silently take a share of every such expense. Their reach is
+// the set of groups listed in service_group_access instead.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS service_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS service_group_access (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    granted_at TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, group_id)
+  );
+`);
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS push_subscriptions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -219,6 +245,64 @@ export function getPushSubscriptionsForUser(userId) {
     FROM push_subscriptions ps
     JOIN users u ON u.id = ps.user_id
     WHERE ps.user_id = ? AND u.push_enabled = 1
+  `).all(userId);
+}
+
+// --- Service account helpers ---
+
+export function getServiceUserByName(name) {
+  return db.prepare('SELECT * FROM users WHERE is_service = 1 AND name = ? COLLATE NOCASE').get(name);
+}
+
+export function createServiceUser(name, email) {
+  const result = db.prepare(
+    'INSERT INTO users (google_id, email, name, is_service) VALUES (?, ?, ?, 1)'
+  ).run('service:' + name.toLowerCase(), normalizeEmail(email), name);
+  return getUserById(result.lastInsertRowid);
+}
+
+export function getServiceTokenByHash(tokenHash) {
+  return db.prepare('SELECT * FROM service_tokens WHERE token_hash = ?').get(tokenHash);
+}
+
+// One live token per service account: issuing a new one revokes the old.
+export const replaceServiceToken = db.transaction((userId, tokenHash) => {
+  db.prepare('DELETE FROM service_tokens WHERE user_id = ?').run(userId);
+  db.prepare('INSERT INTO service_tokens (token_hash, user_id) VALUES (?, ?)').run(tokenHash, userId);
+});
+
+export function hasServiceAccess(groupId, userId) {
+  return !!db.prepare('SELECT 1 FROM service_group_access WHERE group_id = ? AND user_id = ?').get(groupId, userId);
+}
+
+export function grantServiceAccess(userId, groupId) {
+  db.prepare('INSERT OR IGNORE INTO service_group_access (user_id, group_id) VALUES (?, ?)').run(userId, groupId);
+}
+
+export function revokeServiceAccess(userId, groupId) {
+  db.prepare('DELETE FROM service_group_access WHERE user_id = ? AND group_id = ?').run(userId, groupId);
+}
+
+export function getServiceGroups(userId) {
+  return db.prepare(`
+    SELECT g.*, 'service' as role,
+      (SELECT COUNT(*) FROM group_members WHERE group_id = g.id) as member_count
+    FROM service_group_access sga
+    JOIN groups g ON g.id = sga.group_id
+    WHERE sga.user_id = ?
+    ORDER BY g.id
+  `).all(userId);
+}
+
+// Everyone who is a member of at least one group the service account can reach.
+export function getServiceRoster(userId) {
+  return db.prepare(`
+    SELECT DISTINCT u.id, u.name, u.email
+    FROM service_group_access sga
+    JOIN group_members gm ON gm.group_id = sga.group_id
+    JOIN users u ON u.id = gm.user_id
+    WHERE sga.user_id = ?
+    ORDER BY u.id
   `).all(userId);
 }
 
@@ -475,7 +559,10 @@ export function createInvite(groupId, email, invitedBy) {
   if (memberByEmail) return { error: 'Already a member' };
 
   const invite = db.transaction(() => {
-    let user = db.prepare('SELECT id, is_placeholder FROM users WHERE email = ?').get(normalized);
+    let user = db.prepare('SELECT id, is_placeholder, is_service FROM users WHERE email = ?').get(normalized);
+    // Inviting auto-adds the invitee to group_members, which would put a
+    // service account into every equal split. See service_group_access.
+    if (user?.is_service) return { error: 'That is a service account and cannot be invited to a group' };
     if (!user) {
       // Brand new email — create a placeholder user so they can be split with right away.
       const localPart = normalized.split('@')[0];
