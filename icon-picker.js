@@ -75,8 +75,9 @@ export async function classifyExpense({ name }) {
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
     try {
       const response = await client.messages.create({
-        model: 'claude-haiku-4-5',
-        max_tokens: 96,
+        model: 'claude-haiku-5-5',
+        max_tokens: 200,
+        thinking: { type: 'disabled' },
         system: [
           {
             type: 'text',
